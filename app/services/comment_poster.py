@@ -92,9 +92,11 @@ def posting_status() -> dict:
             "remaining_today": max(DAY_CAP - posted_today, 0),
             "last_posted_at": last_at,
             "next_allowed_at": next_allowed,
-            "can_post_now": CAPS_ENABLED
-            and (posted_today < DAY_CAP)
-            and (next_allowed is None or _utcnow() >= next_allowed),
+            "can_post_now": (not CAPS_ENABLED)
+            or (
+                posted_today < DAY_CAP
+                and (next_allowed is None or _utcnow() >= next_allowed)
+            ),
         }
     finally:
         db.close()
