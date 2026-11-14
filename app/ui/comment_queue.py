@@ -140,6 +140,17 @@ def render_comment_queue():
                     col1, col2 = st.columns([1, 3])
                     with col1:
                         post_disabled = not status["can_post_now"]
+                        if post_disabled:
+                            if status["posted_today"] >= status["daily_cap"]:
+                                st.caption(
+                                    f"⏸️ Daily cap reached ({status['posted_today']}/{status['daily_cap']} today)."
+                                )
+                            elif status["next_allowed_at"]:
+                                st.caption(
+                                    f"⏸️ Cooling down until {status['next_allowed_at']:%H:%M} UTC."
+                                )
+                            else:
+                                st.caption("⏸️ Posting not allowed right now.")
                         if st.button(
                             "📤 Post this comment",
                             key=f"post_{comment_id}",
@@ -148,27 +159,33 @@ def render_comment_queue():
                         ):
                             if edited and edited.strip():
                                 approve_comment(comment_id, edited.strip())
-                            with st.spinner("Opening LinkedIn, locating the post, commenting…"):
-                                outcome = post_approved_comments(
-                                    comment_id=comment_id, dry_run=dry
+                            try:
+                                with st.spinner("Opening LinkedIn, locating the post, commenting…"):
+                                    outcome = post_approved_comments(
+                                        comment_id=comment_id, dry_run=dry
+                                    )
+                            except Exception as exc:
+                                st.error(
+                                    f"Comment #{comment_id} could not be posted: {exc}"
                                 )
-                            if outcome.get("blocked_reason"):
-                                st.warning(outcome["blocked_reason"])
-                            for res in outcome.get("results") or []:
-                                if res.get("ok") and not res.get("dry_run"):
-                                    if res.get("confirmed"):
-                                        st.success(
-                                            f"Comment #{comment_id} posted and confirmed on the page."
-                                        )
+                            else:
+                                if outcome.get("blocked_reason"):
+                                    st.warning(outcome["blocked_reason"])
+                                for res in outcome.get("results") or []:
+                                    if res.get("ok") and not res.get("dry_run"):
+                                        if res.get("confirmed"):
+                                            st.success(
+                                                f"Comment #{comment_id} posted and confirmed on the page."
+                                            )
+                                        else:
+                                            st.warning(
+                                                f"Comment #{comment_id}: submit was clicked but the comment "
+                                                "was not found on the page. Check LinkedIn before trusting it."
+                                            )
+                                    elif res.get("ok"):
+                                        st.info(f"Dry run OK for comment #{comment_id} — nothing submitted.")
                                     else:
-                                        st.warning(
-                                            f"Comment #{comment_id}: submit was clicked but the comment "
-                                            "was not found on the page. Check LinkedIn before trusting it."
-                                        )
-                                elif res.get("ok"):
-                                    st.info(f"Dry run OK for comment #{comment_id} — nothing submitted.")
-                                else:
-                                    st.error(f"Comment #{comment_id} failed: {res.get('error')}")
+                                        st.error(f"Comment #{comment_id} failed: {res.get('error')}")
                             st.rerun()
                     with col2:
                         if item["post_url"] and item["post_url"].startswith("http"):
