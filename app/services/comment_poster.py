@@ -230,6 +230,9 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                 results.append({"comment_id": item["comment_id"], "ok": False, "error": str(e)})
                 continue
 
+            # Wait for LinkedIn to process the submission before verifying.
+            page.wait_for_timeout(3000)
+
             # A click is not proof: confirm the comment is actually on the page.
             # Comments often sit under a collapsed "Load more comments", so try
             # expanding once before declaring it unverified.
@@ -240,16 +243,16 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                         more = page.get_by_text(label, exact=False)
                         if more.count() and more.first.is_visible():
                             more.first.click()
-                            page.wait_for_timeout(2500)
+                            page.wait_for_timeout(3000)
                             break
                     except Exception:
                         continue
                 confirmed = comment_visible(page, item["comment_text"])
 
-            # Second signal: LinkedIn clears the composer when it accepts the
-            # comment. Either signal is enough to treat it as posted.
-            if submitted and not confirmed:
-                confirmed = comment_editor_cleared(page)
+            # Editor cleared alone is NOT reliable confirmation: LinkedIn clears
+            # the composer on submit regardless of whether the comment actually
+            # posted. Only treat the comment as confirmed if we see it on the page.
+            editor_cleared = comment_editor_cleared(page) if submitted else False
 
             db = SessionLocal()
             try:
@@ -257,19 +260,34 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                     GeneratedComment.id == item["comment_id"]
                 ).first()
                 if submitted and row:
-                    row.status = "published" if confirmed else "published_unverified"
                     row.published_at = _utcnow()
-                    row.publish_error = (
-                        None if confirmed
-                        else "Submit clicked, but the comment was not found on the page — verify manually"
-                    )
+                    if confirmed:
+                        row.status = "published"
+                        row.publish_error = None
+                    else:
+                        row.status = "published_unverified"
+                        if editor_cleared:
+                            row.publish_error = (
+                                "Submit clicked and editor cleared, but comment not found on page — "
+                                "verify manually on LinkedIn"
+                            )
+                        else:
+                            row.publish_error = (
+                                "Submit clicked, but the comment was not found on the page — verify manually"
+                            )
                     _touch_creator(db, item["author_url"], item["author_name"])
                 db.commit()
             finally:
                 db.close()
 
             results.append(
-                {"comment_id": item["comment_id"], "ok": True, "dry_run": dry, "confirmed": confirmed}
+                {
+                    "comment_id": item["comment_id"],
+                    "ok": True,
+                    "dry_run": dry,
+                    "confirmed": confirmed,
+                    "editor_cleared": editor_cleared,
+                }
             )
             if submitted:
                 posted += 1

@@ -177,10 +177,16 @@ def render_comment_queue():
                                             st.success(
                                                 f"Comment #{comment_id} posted and confirmed on the page."
                                             )
-                                        else:
+                                        elif res.get("editor_cleared"):
                                             st.warning(
-                                                f"Comment #{comment_id}: submit was clicked but the comment "
-                                                "was not found on the page. Check LinkedIn before trusting it."
+                                                f"Comment #{comment_id}: submit clicked and editor cleared, "
+                                                "but the comment was not found on the page. "
+                                                "Verify manually on LinkedIn."
+                                            )
+                                        else:
+                                            st.error(
+                                                f"Comment #{comment_id}: submit was clicked but posting "
+                                                "could not be verified. Check LinkedIn."
                                             )
                                     elif res.get("ok"):
                                         st.info(f"Dry run OK for comment #{comment_id} — nothing submitted.")
