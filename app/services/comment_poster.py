@@ -12,6 +12,7 @@ This is the irreversible step, so it is conservative by design:
 Every attempt updates the DB, so nothing is ever posted twice.
 """
 
+import os
 from datetime import datetime, timedelta
 
 from app.automation.actions import (
@@ -34,6 +35,13 @@ from app.db.session import SessionLocal
 DAY_CAP = settings.MAX_COMMENTS_PER_DAY
 CREATOR_COOLDOWN = timedelta(hours=settings.MAX_COMMENTS_PER_CREATOR_PER_48H * 48)
 GAP = timedelta(hours=settings.MIN_HOURS_BETWEEN_COMMENTS)
+
+CAPS_ENABLED = os.getenv("LINKEDIN_COMMENT_CAPS_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 
 
 def _utcnow() -> datetime:
@@ -84,9 +92,9 @@ def posting_status() -> dict:
             "remaining_today": max(DAY_CAP - posted_today, 0),
             "last_posted_at": last_at,
             "next_allowed_at": next_allowed,
-            "can_post_now": (
-                posted_today < DAY_CAP and (next_allowed is None or _utcnow() >= next_allowed)
-            ),
+            "can_post_now": CAPS_ENABLED
+            and (posted_today < DAY_CAP)
+            and (next_allowed is None or _utcnow() >= next_allowed),
         }
     finally:
         db.close()
@@ -116,17 +124,18 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
     dry = is_dry_run() if dry_run is None else dry_run
     status = posting_status()
 
-    if status["posted_today"] >= DAY_CAP:
-        return {"posted": 0, "results": [], "blocked_reason": f"Daily cap reached ({DAY_CAP})."}
-    if status["next_allowed_at"] and _utcnow() < status["next_allowed_at"]:
-        return {
-            "posted": 0,
-            "results": [],
-            "blocked_reason": (
-                f"Cooling down until {status['next_allowed_at']:%H:%M} UTC "
-                f"({settings.MIN_HOURS_BETWEEN_COMMENTS}h between comments)."
-            ),
-        }
+    if CAPS_ENABLED:
+        if status["posted_today"] >= DAY_CAP:
+            return {"posted": 0, "results": [], "blocked_reason": f"Daily cap reached ({DAY_CAP})."}
+        if status["next_allowed_at"] and _utcnow() < status["next_allowed_at"]:
+            return {
+                "posted": 0,
+                "results": [],
+                "blocked_reason": (
+                    f"Cooling down until {status['next_allowed_at']:%H:%M} UTC "
+                    f"({settings.MIN_HOURS_BETWEEN_COMMENTS}h between comments)."
+                ),
+            }
 
     db = SessionLocal()
     try:
