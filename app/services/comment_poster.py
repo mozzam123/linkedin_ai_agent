@@ -27,6 +27,7 @@ from app.automation.actions import (
     is_dry_run,
 )
 from app.core.config import settings
+from app.core.tracing import TraceCollector
 from app.db.models.creator_profile_model import CreatorProfile
 from app.db.models.discovered_post_model import DiscoveredPost
 from app.db.models.generated_comment_model import GeneratedComment
@@ -201,6 +202,7 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
         goto(page, FEED_URL)
         ensure_logged_in(page)
 
+        collector = TraceCollector()
         for item in queue:
             try:
                 submitted = comment_on_post(
@@ -211,15 +213,17 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                     post_url=item["post_url"],
                     author_url=item["author_url"],
                     dry_run=dry,
+                    collector=collector,
                 )
             except ActionError as e:
+                trace = collector.get_trace()
                 db = SessionLocal()
                 try:
                     row = db.query(GeneratedComment).filter(
                         GeneratedComment.id == item["comment_id"]
                     ).first()
                     if row:
-                        row.publish_error = str(e)
+                        row.publish_error = f"{e}\n\nTRACE:\n{trace}"
                         # A post that can no longer be located will never succeed:
                         # take it out of the approved pool instead of retrying forever.
                         if "could not be located" in str(e) or "not in the feed" in str(e):
@@ -227,7 +231,7 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                         db.commit()
                 finally:
                     db.close()
-                results.append({"comment_id": item["comment_id"], "ok": False, "error": str(e)})
+                results.append({"comment_id": item["comment_id"], "ok": False, "error": str(e), "trace": trace})
                 continue
 
             # Wait for LinkedIn to process the submission before verifying.
@@ -287,6 +291,7 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
                     "dry_run": dry,
                     "confirmed": confirmed,
                     "editor_cleared": editor_cleared,
+                    "trace": collector.get_trace(),
                 }
             )
             if submitted:

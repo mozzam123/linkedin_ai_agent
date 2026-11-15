@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from playwright.sync_api import Locator, Page, sync_playwright
 
 from app.core.config import settings
+from app.core.tracing import TraceCollector, trace_step
 
 FEED_URL = "https://www.linkedin.com/feed/"
 LOGIN_URL_MARKERS = ("login", "authwall", "checkpoint", "uas/login")
@@ -469,6 +470,7 @@ def comment_on_post(
     post_url: str | None = None,
     author_url: str | None = None,
     dry_run: bool | None = None,
+    collector: TraceCollector | None = None,
 ) -> bool:
     """
     Comment on a post.
@@ -479,45 +481,72 @@ def comment_on_post(
       3. the author's activity page, which sometimes exposes a permalink
 
     Returns True when the comment was submitted, False in dry-run mode.
+
+    `collector` records each browser step with timing and outcome so a failed
+    attempt can be traced back to the exact step (locate → open → type → submit → verify).
     """
+    if collector is None:
+        collector = TraceCollector()
     permalink = post_url if (post_url or "").startswith("http") else ""
 
     if permalink:
-        return _comment_on_permalink(page, permalink, comment_text, dry_run)
+        return _comment_on_permalink(page, permalink, comment_text, dry_run, collector)
 
     # 2. Live feed
-    goto(page, FEED_URL)
-    page.wait_for_timeout(2500)
-    card = find_card_by_text(page, post_text, author_name)
+    with trace_step(collector, "goto_feed", {}):
+        goto(page, FEED_URL)
+        page.wait_for_timeout(2500)
+    with trace_step(collector, "locate_post_card", {"post_text": post_text, "author": author_name}):
+        card = find_card_by_text(page, post_text, author_name)
     if card is not None:
         card.scroll_into_view_if_needed()
         page.wait_for_timeout(500)
-        editor = open_comment_box(page, card)
-        if not type_text(page, editor, comment_text):
-            raise ActionError("Comment text did not land in the comment box.")
-        submit = comment_submit_button(page, card, editor=editor)
-        if not wait_until_enabled(submit, page, 5000):
-            raise ActionError("Comment button stayed disabled after typing.")
-        return click_or_skip(page, submit, "Comment", dry_run)
+        with trace_step(collector, "open_comment_box", {}):
+            editor = open_comment_box(page, card)
+        with trace_step(collector, "type_comment", {"chars": len(comment_text or "")}):
+            if not type_text(page, editor, comment_text):
+                raise ActionError("Comment text did not land in the comment box.")
+        with trace_step(collector, "find_submit_button", {}):
+            submit = comment_submit_button(page, card, editor=editor)
+        with trace_step(collector, "wait_submit_enabled", {}):
+            if not wait_until_enabled(submit, page, 5000):
+                raise ActionError("Comment button stayed disabled after typing.")
+        with trace_step(collector, "submit_comment", {"dry_run": bool(dry_run)}):
+            return click_or_skip(page, submit, "Comment", dry_run)
 
     # 3. Author activity page (best effort)
     if author_url:
-        resolved = resolve_permalink(page, author_url, post_text)
+        with trace_step(collector, "resolve_permalink", {"author_url": author_url}):
+            resolved = resolve_permalink(page, author_url, post_text)
         if resolved:
-            return _comment_on_permalink(page, resolved, comment_text, dry_run)
+            return _comment_on_permalink(page, resolved, comment_text, dry_run, collector)
 
+    collector.log_step(
+        "locate_post",
+        {"post_text": post_text, "author": author_url},
+        {"ok": False, "error": "post not found"},
+        0,
+    )
     raise ActionError("That post could not be located in the feed or on the author's profile.")
 
 
-def _comment_on_permalink(page: Page, permalink: str, comment_text: str, dry_run: bool | None) -> bool:
-    goto_post(page, permalink)
-    editor = open_comment_box(page)
-    if not type_text(page, editor, comment_text):
-        raise ActionError("Comment text did not land in the comment box.")
-    submit = comment_submit_button(page, editor=editor)
-    if not wait_until_enabled(submit, page, 5000):
-        raise ActionError("Comment button stayed disabled after typing.")
-    return click_or_skip(page, submit, "Comment", dry_run)
+def _comment_on_permalink(page: Page, permalink: str, comment_text: str, dry_run: bool | None, collector: TraceCollector | None = None) -> bool:
+    if collector is None:
+        collector = TraceCollector()
+    with trace_step(collector, "open_post", {"permalink": permalink}):
+        goto_post(page, permalink)
+    with trace_step(collector, "open_comment_box", {}):
+        editor = open_comment_box(page)
+    with trace_step(collector, "type_comment", {"chars": len(comment_text or "")}):
+        if not type_text(page, editor, comment_text):
+            raise ActionError("Comment text did not land in the comment box.")
+    with trace_step(collector, "find_submit_button", {}):
+        submit = comment_submit_button(page, editor=editor)
+    with trace_step(collector, "wait_submit_enabled", {}):
+        if not wait_until_enabled(submit, page, 5000):
+            raise ActionError("Comment button stayed disabled after typing.")
+    with trace_step(collector, "submit_comment", {"dry_run": bool(dry_run)}):
+        return click_or_skip(page, submit, "Comment", dry_run)
 
 
 # ── Self test ─────────────────────────────────────────────────────────────────

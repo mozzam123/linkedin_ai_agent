@@ -192,6 +192,10 @@ def render_comment_queue():
                                         st.info(f"Dry run OK for comment #{comment_id} — nothing submitted.")
                                     else:
                                         st.error(f"Comment #{comment_id} failed: {res.get('error')}")
+                                        trace = res.get("trace")
+                                        if trace:
+                                            with st.expander("🔍 Posting trace (where it failed)"):
+                                                st.code(trace)
                             st.rerun()
                     with col2:
                         if item["post_url"] and item["post_url"].startswith("http"):
@@ -209,6 +213,14 @@ def render_comment_queue():
         return
 
     st.markdown(f"### {len(items)} comment(s) waiting for review")
+
+    col_reject_all, _ = st.columns([1, 5])
+    with col_reject_all:
+        if st.button("🗑️ Reject all review", use_container_width=True):
+            for item in items:
+                reject_comment(item["comment_id"])
+            st.success(f"Rejected {len(items)} comment(s).")
+            st.rerun()
 
     for item in items:
         comment_id = item["comment_id"]
