@@ -8,6 +8,8 @@ posted from this screen.
 import streamlit as st
 
 from app.core.config import settings
+from app.db.models.generated_comment_model import GeneratedComment
+from app.db.session import SessionLocal
 from app.services.comment_poster import DAY_CAP, post_approved_comments, posting_status
 from app.services.comment_scheduler import last_run, next_run_at
 from app.services.comment_service import (
@@ -16,6 +18,7 @@ from app.services.comment_service import (
     pending_comments,
     reject_comment,
     run_comment_workflow,
+    unverified_comments,
 )
 
 
@@ -112,6 +115,40 @@ def render_comment_queue():
             "your feed after that, and the agent can no longer find it."
         )
 
+        # ── Last posting result (persists across reruns) ──────────────────
+        last = st.session_state.get("last_post_result")
+        if last:
+            comment_id = last["comment_id"]
+            if not last.get("ok"):
+                if last.get("blocked_reason"):
+                    st.error(
+                        f"❌ Comment #{comment_id} could not be posted: {last['blocked_reason']}"
+                    )
+                elif last.get("error"):
+                    st.error(
+                        f"❌ Comment #{comment_id} could not be posted: {last['error']}"
+                    )
+                else:
+                    st.error(f"❌ Comment #{comment_id} could not be posted.")
+            elif last.get("dry_run"):
+                st.info(f"ℹ️ Comment #{comment_id}: dry run OK — nothing submitted.")
+            elif last.get("confirmed"):
+                st.success(f"✅ Comment #{comment_id} posted and confirmed on LinkedIn.")
+            elif last.get("editor_cleared"):
+                st.warning(
+                    f"⚠️ Comment #{comment_id}: submit clicked and editor cleared, "
+                    f"but comment not confirmed on page — verify manually on LinkedIn."
+                )
+            else:
+                st.error(
+                    f"❌ Comment #{comment_id}: submit was clicked but posting "
+                    f"could not be verified."
+                )
+            if st.button("Dismiss", key=f"dismiss_post_{comment_id}"):
+                del st.session_state["last_post_result"]
+                st.rerun()
+            st.markdown("---")
+
         # Approved comments, each with its own Post button
         approved = approved_comments()
         if approved:
@@ -160,43 +197,40 @@ def render_comment_queue():
                             if edited and edited.strip():
                                 approve_comment(comment_id, edited.strip())
                             try:
-                                with st.spinner("Opening LinkedIn, locating the post, commenting…"):
+                                with st.spinner(
+                                    "Opening LinkedIn, locating the post, commenting…"
+                                ):
                                     outcome = post_approved_comments(
                                         comment_id=comment_id, dry_run=dry
                                     )
                             except Exception as exc:
-                                st.error(
-                                    f"Comment #{comment_id} could not be posted: {exc}"
-                                )
+                                st.session_state["last_post_result"] = {
+                                    "comment_id": comment_id,
+                                    "ok": False,
+                                    "error": str(exc),
+                                }
+                                st.rerun()
                             else:
                                 if outcome.get("blocked_reason"):
-                                    st.warning(outcome["blocked_reason"])
-                                for res in outcome.get("results") or []:
-                                    if res.get("ok") and not res.get("dry_run"):
-                                        if res.get("confirmed"):
-                                            st.success(
-                                                f"Comment #{comment_id} posted and confirmed on the page."
-                                            )
-                                        elif res.get("editor_cleared"):
-                                            st.warning(
-                                                f"Comment #{comment_id}: submit clicked and editor cleared, "
-                                                "but the comment was not found on the page. "
-                                                "Verify manually on LinkedIn."
-                                            )
-                                        else:
-                                            st.error(
-                                                f"Comment #{comment_id}: submit was clicked but posting "
-                                                "could not be verified. Check LinkedIn."
-                                            )
-                                    elif res.get("ok"):
-                                        st.info(f"Dry run OK for comment #{comment_id} — nothing submitted.")
-                                    else:
-                                        st.error(f"Comment #{comment_id} failed: {res.get('error')}")
-                                        trace = res.get("trace")
-                                        if trace:
-                                            with st.expander("🔍 Posting trace (where it failed)"):
-                                                st.code(trace)
-                            st.rerun()
+                                    st.session_state["last_post_result"] = {
+                                        "comment_id": comment_id,
+                                        "ok": False,
+                                        "blocked_reason": outcome["blocked_reason"],
+                                    }
+                                else:
+                                    for res in outcome.get("results") or []:
+                                        st.session_state["last_post_result"] = {
+                                            "comment_id": comment_id,
+                                            "ok": res.get("ok", False),
+                                            "confirmed": res.get("confirmed", False),
+                                            "editor_cleared": res.get(
+                                                "editor_cleared", False
+                                            ),
+                                            "dry_run": res.get("dry_run", False),
+                                            "error": res.get("error"),
+                                        }
+                                        break  # one result per run
+                                st.rerun()
                     with col2:
                         if item["post_url"] and item["post_url"].startswith("http"):
                             st.link_button(
@@ -204,6 +238,85 @@ def render_comment_queue():
                             )
         else:
             st.info("No approved comments waiting. Approve a draft below, then post it here.")
+
+        # ── Unverified comments (posted but not confirmed) ────────────────
+        unverified = unverified_comments()
+        if unverified:
+            st.markdown("### ⚠️ Unverified comments — confirm or retry")
+            st.caption(
+                "These were submitted to LinkedIn but couldn't be confirmed on the page. "
+                "Check LinkedIn manually: if the comment appears, mark it published; "
+                "otherwise retry below."
+            )
+            for item in unverified:
+                comment_id = item["comment_id"]
+                author = item["author_name"] or "Unknown author"
+                preview = (item["comment_text"] or "").strip().replace("\n", " ")[:70]
+                with st.expander(f"{author} — {preview}…", expanded=False):
+                    st.markdown(f"**Original post** · self score {_score_badge(item['self_score'])}")
+                    if item.get("publish_error"):
+                        st.error(f"Last error: {item['publish_error']}")
+                    if item["post_url"] and item["post_url"].startswith("http"):
+                        st.link_button(
+                            "Open post on LinkedIn", item["post_url"], use_container_width=True
+                        )
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        if st.button(
+                            "Mark published", key=f"mark_pub_{comment_id}", use_container_width=True
+                        ):
+                            db = SessionLocal()
+                            try:
+                                row = (
+                                    db.query(GeneratedComment)
+                                    .filter(GeneratedComment.id == comment_id)
+                                    .first()
+                                )
+                                if row:
+                                    row.status = "published"
+                                    row.publish_error = None
+                                    db.commit()
+                                    st.success(f"Comment #{comment_id} marked published.")
+                            finally:
+                                db.close()
+                            st.rerun()
+                    with col2:
+                        if st.button(
+                            "Retry post", key=f"retry_{comment_id}", use_container_width=True
+                        ):
+                            try:
+                                with st.spinner("Retrying comment post…"):
+                                    outcome = post_approved_comments(
+                                        comment_id=comment_id, dry_run=dry
+                                    )
+                            except Exception as exc:
+                                st.session_state["last_post_result"] = {
+                                    "comment_id": comment_id,
+                                    "ok": False,
+                                    "error": str(exc),
+                                }
+                            else:
+                                if outcome.get("blocked_reason"):
+                                    st.session_state["last_post_result"] = {
+                                        "comment_id": comment_id,
+                                        "ok": False,
+                                        "blocked_reason": outcome["blocked_reason"],
+                                    }
+                                else:
+                                    for res in outcome.get("results") or []:
+                                        st.session_state["last_post_result"] = {
+                                            "comment_id": comment_id,
+                                            "ok": res.get("ok", False),
+                                            "confirmed": res.get("confirmed", False),
+                                            "editor_cleared": res.get(
+                                                "editor_cleared", False
+                                            ),
+                                            "dry_run": res.get("dry_run", False),
+                                            "error": res.get("error"),
+                                        }
+                                        break
+                            st.rerun()
+            st.markdown("---")
 
     st.markdown("---")
     items = pending_comments()

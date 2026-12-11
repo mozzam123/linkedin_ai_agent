@@ -142,3 +142,34 @@ def approved_comments(limit: int = 50) -> list[dict]:
         ]
     finally:
         db.close()
+
+
+def unverified_comments(limit: int = 50) -> list[dict]:
+    """Comments posted but not confirmed on LinkedIn, awaiting manual verification or retry."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(GeneratedComment, DiscoveredPost)
+            .join(DiscoveredPost, GeneratedComment.discovered_post_id == DiscoveredPost.id)
+            .filter(GeneratedComment.status == "published_unverified")
+            .order_by(GeneratedComment.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [
+            {
+                "comment_id": comment.id,
+                "post_id": post.id,
+                "post_url": post.post_url,
+                "author_name": post.author_name,
+                "post_text": post.post_text,
+                "comment_text": comment.comment_text,
+                "self_score": comment.self_score,
+                "self_critique": comment.self_critique,
+                "created_at": comment.created_at,
+                "publish_error": comment.publish_error,
+            }
+            for comment, post in rows
+        ]
+    finally:
+        db.close()

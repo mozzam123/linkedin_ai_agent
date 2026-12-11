@@ -13,6 +13,7 @@ Every attempt updates the DB, so nothing is ever posted twice.
 """
 
 import os
+import time
 from datetime import datetime, timedelta
 
 from app.automation.actions import (
@@ -115,6 +116,32 @@ def _touch_creator(db, author_url: str | None, author_name: str | None) -> None:
     creator.total_comments_made = (creator.total_comments_made or 0) + 1
 
 
+def _wait_for_comment_visible(page, comment_text: str, timeout_seconds: int = 15) -> bool:
+    """Poll for comment visibility, expanding collapsed comments between checks.
+
+    LinkedIn clears the editor on submit but the comment text can take several
+    seconds to render, and it often sits under a collapsed "Load more comments"
+    section. Poll instead of checking once so a slow render isn't misreported
+    as a failed post.
+    """
+    deadline = time.time() + timeout_seconds
+    labels = ("Load more comments", "Show previous comments", "View more comments")
+    while time.time() < deadline:
+        if comment_visible(page, comment_text):
+            return True
+        for label in labels:
+            try:
+                more = page.get_by_text(label, exact=False)
+                if more.count() and more.first.is_visible():
+                    more.first.click()
+                    page.wait_for_timeout(2000)
+                    break
+            except Exception:
+                continue
+        page.wait_for_timeout(2000)
+    return False
+
+
 def post_approved_comments(limit: int | None = None, dry_run: bool | None = None, comment_id: int | None = None) -> dict:
     """
     Post approved comments, one per run.
@@ -142,10 +169,13 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
 
     db = SessionLocal()
     try:
+        # When retrying a specific comment (comment_id given), also include
+        # previously unverified posts so the user can retry them directly.
+        statuses = ("approved", "published_unverified") if comment_id is not None else ("approved",)
         rows = (
             db.query(GeneratedComment, DiscoveredPost)
             .join(DiscoveredPost, GeneratedComment.discovered_post_id == DiscoveredPost.id)
-            .filter(GeneratedComment.status == "approved")
+            .filter(GeneratedComment.status.in_(statuses))
             .all()
         )
 
@@ -238,20 +268,12 @@ def post_approved_comments(limit: int | None = None, dry_run: bool | None = None
             page.wait_for_timeout(3000)
 
             # A click is not proof: confirm the comment is actually on the page.
-            # Comments often sit under a collapsed "Load more comments", so try
-            # expanding once before declaring it unverified.
-            confirmed = bool(submitted and comment_visible(page, item["comment_text"]))
-            if submitted and not confirmed:
-                for label in ("Load more comments", "Show previous comments", "View more comments"):
-                    try:
-                        more = page.get_by_text(label, exact=False)
-                        if more.count() and more.first.is_visible():
-                            more.first.click()
-                            page.wait_for_timeout(3000)
-                            break
-                    except Exception:
-                        continue
-                confirmed = comment_visible(page, item["comment_text"])
+            # Poll visibility over several seconds, expanding collapsed comments
+            # between checks, so a slow render or collapsed thread doesn't
+            # falsely mark the post as unverified.
+            confirmed = bool(
+                submitted and _wait_for_comment_visible(page, item["comment_text"])
+            )
 
             # Editor cleared alone is NOT reliable confirmation: LinkedIn clears
             # the composer on submit regardless of whether the comment actually
